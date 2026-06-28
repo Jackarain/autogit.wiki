@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
+#include <filesystem> // 替代 boost/filesystem.hpp
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -119,17 +119,69 @@ bool object_exists(const std::string &objects_dir, const std::string &oid) {
   return fs::exists(lfs_object_path(objects_dir, oid), ec);
 }
 
+std::string trim(const std::string& str) {
+    auto start = std::find_if_not(str.begin(), str.end(), [](unsigned char ch) { return std::isspace(ch); });
+    auto end = std::find_if_not(str.rbegin(), str.rend(), [](unsigned char ch) { return std::isspace(ch); }).base();
+    return (start < end) ? std::string(start, end) : "";
+}
+
 // 判断是否为 bare 仓库（目录以 .git 结尾 且 不存在 .git 子目录）
-bool is_bare_repo(const std::string &repo_path) {
-  std::error_code ec;
-  if (repo_path.size() >= 4 &&
-      repo_path.compare(repo_path.size() - 4, 4, ".git") == 0) {
-    if (fs::is_directory(repo_path, ec)) {
-      if (!fs::exists(repo_path + "/.git", ec))
-        return true;
+bool is_bare_repo(const std::filesystem::path &repo_path) {
+std::error_code ec;
+    fs::path config_path;
+
+    // 1. 定位潜在的 config 文件路径
+    if (fs::exists(repo_path / "config", ec)) {
+        // 可能是 bare 仓库，config 直接在根目录下
+        config_path = repo_path / "config";
+    } else if (fs::exists(repo_path / ".git" / "config", ec)) {
+        // 普通仓库，config 在 .git 子目录下
+        config_path = repo_path / ".git" / "config";
+    } else {
+        // 连 config 文件都没有，显然不是合法的 git 仓库
+        return false;
     }
-  }
-  return false;
+
+    // 2. 解析 config 文件
+    std::ifstream file(config_path);
+    if (!file.is_open()) {
+        return false;
+    }
+
+    std::string line;
+    bool in_core_section = false;
+
+    while (std::getline(file, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') {
+            continue; // 跳过空行和注释
+        }
+
+        // 检查是否进入了新的 section
+        if (line[0] == '[' && line.back() == ']') {
+            std::string section = line.substr(1, line.size() - 2);
+            section = trim(section);
+            // git config 的 section 可能是 [core] 或者 [core "subset"]
+            in_core_section = (section == "core");
+            continue;
+        }
+
+        // 如果在 [core] section 内，寻找 bare 属性
+        if (in_core_section) {
+            auto delim_pos = line.find('=');
+            if (delim_pos != std::string::npos) {
+                std::string key = trim(line.substr(0, delim_pos));
+                std::string value = trim(line.substr(delim_pos + 1));
+
+                if (key == "bare") {
+                    // git 对 boolean 的转换比较宽松，true/yes/on/1 都算 true
+                    return (value == "true" || value == "yes" || value == "on" || value == "1");
+                }
+            }
+        }
+    }
+
+    return false; // 默认或者没找到 bare = true 则认为不是 bare 仓库
 }
 
 int main(int argc, char **argv) {
